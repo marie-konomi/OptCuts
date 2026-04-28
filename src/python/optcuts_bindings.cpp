@@ -118,7 +118,21 @@ PYBIND11_MODULE(optcuts, m) {
         .def("get_last_energy_val", &OptCuts::Optimizer::getLastEnergyVal, py::arg("exclude_scaffold") = false)
         .def("create_fracture", [](OptCuts::Optimizer& self, double stress_thres, int prop_type, bool allow_prop, bool allow_in_split) {
             return self.createFracture(stress_thres, prop_type, allow_prop, allow_in_split);
-        }, py::arg("stress_thres"), py::arg("prop_type") = 0, py::arg("allow_propagate") = true, py::arg("allow_in_split") = false);
+        }, py::arg("stress_thres"), py::arg("prop_type") = 0, py::arg("allow_propagate") = true, py::arg("allow_in_split") = false)
+        .def("get_scaffold", [](OptCuts::Optimizer& self) {
+            if (!self.isScaffolding())
+                throw std::runtime_error("get_scaffold: scaffolding was disabled for this optimizer");
+            const OptCuts::Scaffold& scaf = self.getScaffold();
+            const OptCuts::TriMesh&  air  = scaf.airMesh;
+            return py::make_tuple(
+                air.V,
+                air.F,
+                scaf.bnd,
+                scaf.localVI2Global,
+                scaf.wholeMeshSize
+            );
+        }, "Return (airV, airF, bnd, localVI2Global, wholeMeshSize) of the scaffold.\n"
+           "Call after precompute() or solve().");
 
     py::class_<OptCuts::Energy>(m, "Energy");
     py::class_<OptCuts::SymDirichletEnergy, OptCuts::Energy>(m, "SymDirichletEnergy").def(py::init<>());
@@ -205,6 +219,28 @@ PYBIND11_MODULE(optcuts, m) {
         return py::make_tuple(r.V, r.F);
     }, "Return (V, F) of result. After run_main() use saved copy; during step-by-step use current optimizer.");
 
+    m.def("get_result_scaffold", []() {
+        if (optimizer == nullptr || triSoup.empty())
+            throw std::runtime_error("get_result_scaffold: no result (only works after run_main(). "
+                                     "If you used Optimizer directly, call opt.get_scaffold() instead)");
+        if (!optimizer->isScaffolding())
+            throw std::runtime_error("get_result_scaffold: scaffolding was disabled for this optimizer");
+        const OptCuts::Scaffold& scaf = optimizer->getScaffold();
+        const OptCuts::TriMesh&  air  = scaf.airMesh;
+        return py::make_tuple(
+            air.V,                  // (N, 2) air mesh UV positions
+            air.F,                  // (M, 3) air mesh triangles
+            scaf.bnd,               // boundary vertex indices into result mesh
+            scaf.localVI2Global,    // air mesh local VI -> augmented system global VI
+            scaf.wholeMeshSize      // total DOF count of augmented system
+        );
+    }, "Return (airV, airF, bnd, localVI2Global, wholeMeshSize) of the scaffold after solve(). "
+       "airV: (N,2) UV coords of the air mesh. "
+       "airF: (M,3) triangles of the air mesh. "
+       "bnd:  boundary vertex indices in the result mesh numbering. "
+       "localVI2Global: air mesh local VI -> augmented system global VI. "
+       "wholeMeshSize:  nv + |airV| - |bnd| (total augmented DOFs).");
+
     // ----- Standalone optimize_uv (no main.cpp state) -----
     m.def("optimize_uv", [](
             const Eigen::MatrixXd& V,
@@ -241,19 +277,22 @@ PYBIND11_MODULE(optcuts, m) {
     // ----- run_from_files: convenience wrapper that builds argv and calls run_main (headless) -----
     m.def("run_from_files", [](const std::string& mesh_path, const std::string& output_path,
             int max_iter, double lambda_init, bool scaffolding,
-            double sigma1_bound, double sigma2_bound, int max_topo_iters,
+            double sigma1_min, double sigma1_max, double sigma2_bound, int max_topo_iters,
             double upper_bound, double frac_thres, bool topo_line_search) {
         if (upper_bound <= 4.0) upper_bound = 4.1;
         size_t last = output_path.find_last_of("/\\");
         outputFolderPath = (last == std::string::npos) ? "./" : output_path.substr(0, last + 1);
+        // argv layout: optcuts 100 mesh lambda 1.0 0 upper_bound scaffolding
+        //              sigma1_min sigma1_max sigma2_bound initCutOption
         std::vector<std::string> argv_str = {"optcuts", "100", mesh_path};
         argv_str.push_back(std::to_string(lambda_init));
         argv_str.push_back("1.0");
         argv_str.push_back("0");
         argv_str.push_back(std::to_string(upper_bound));
         argv_str.push_back(scaffolding ? "1" : "0");
-        argv_str.push_back(std::to_string(sigma1_bound));
-        argv_str.push_back(std::to_string(sigma2_bound));
+        argv_str.push_back(std::to_string(sigma1_min));  // argv[8]
+        argv_str.push_back(std::to_string(sigma1_max));  // argv[9]
+        argv_str.push_back(std::to_string(sigma2_bound)); // argv[10]
         std::vector<char*> argv_c;
         for (auto& s : argv_str) argv_c.push_back(const_cast<char*>(s.c_str()));
         int ret = run_optcuts_main(static_cast<int>(argv_c.size()), argv_c.data());
@@ -269,7 +308,9 @@ PYBIND11_MODULE(optcuts, m) {
     },
     py::arg("mesh_path"), py::arg("output_path"),
     py::arg("max_iter") = 100, py::arg("lambda_init") = 0.999, py::arg("scaffolding") = true,
-    py::arg("sigma1_bound") = 0.0, py::arg("sigma2_bound") = 0.0,
+    py::arg("sigma1_min") = 1.0, py::arg("sigma1_max") = 1.0, py::arg("sigma2_bound") = 0.0,
     py::arg("max_topo_iters") = 20, py::arg("upper_bound") = 4.1, py::arg("frac_thres") = 0.0, py::arg("topo_line_search") = true,
-    "Convenience: set output folder, run main in headless mode (progMode=100), return (UV, F, iter_num). Output files go to output_path.");
+    "Convenience wrapper for headless OptCuts. Returns (UV, F, iter_num).\n"
+    "sigma1_min/sigma1_max: acceptable σ1 range; outside this range adds a symmetric-Dirichlet\n"
+    "penalty (σ1/ref)²+(ref/σ1)² to measure_bound, inside adds 2.");
 }

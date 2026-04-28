@@ -25,7 +25,7 @@ namespace OptCuts {
     void SymDirichletEnergy::getEnergyValPerElem(const TriMesh& data, Eigen::VectorXd& energyValPerElem, bool uniformWeight) const
     {
         const double normalizer_div = data.surfaceArea;
-        const bool useIdeal = (sigma1_ideal_ != 1.0 || sigma2_ideal_ != 1.0);
+        const bool useIdeal = (sigma1_min_ != 1.0 || sigma1_max_ != 1.0 || sigma2_ideal_ != 1.0);
 
         energyValPerElem.resize(data.F.rows());
         for(int triI = 0; triI < data.F.rows(); triI++) {
@@ -56,9 +56,15 @@ namespace OptCuts {
                 double s1 = svd.singularValues()(0);
                 double s2 = svd.singularValues()(1);
                 if(s1 < s2) std::swap(s1, s2);
-                energyValPerElem[triI] = w * (
-                    (s1/sigma1_ideal_)*(s1/sigma1_ideal_) + (s2/sigma2_ideal_)*(s2/sigma2_ideal_) +
-                    (sigma1_ideal_/s1)*(sigma1_ideal_/s1) + (sigma2_ideal_/s2)*(sigma2_ideal_/s2));
+                double e_s1;
+                if(s1 >= sigma1_min_ && s1 <= sigma1_max_) {
+                    e_s1 = 2.0;
+                } else {
+                    const double si1 = (s1 < sigma1_min_) ? sigma1_min_ : sigma1_max_;
+                    e_s1 = (s1/si1)*(s1/si1) + (si1/s1)*(si1/s1);
+                }
+                energyValPerElem[triI] = w * (e_s1 +
+                    (s2/sigma2_ideal_)*(s2/sigma2_ideal_) + (sigma2_ideal_/s2)*(sigma2_ideal_/s2));
             } else {
                 energyValPerElem[triI] = w * (1.0 + data.triAreaSq[triI] / area_U / area_U) *
                     ((U3m1.squaredNorm() * data.e0SqLen[triI] + U2m1.squaredNorm() * data.e1SqLen[triI]) / 4 / data.triAreaSq[triI] -
@@ -280,7 +286,7 @@ namespace OptCuts {
     void SymDirichletEnergy::computeGradient(const TriMesh& data, Eigen::VectorXd& gradient, bool uniformWeight) const
     {
         const double normalizer_div = data.surfaceArea;
-        const bool useIdeal = (sigma1_ideal_ != 1.0 || sigma2_ideal_ != 1.0);
+        const bool useIdeal = (sigma1_min_ != 1.0 || sigma1_max_ != 1.0 || sigma2_ideal_ != 1.0);
 
         gradient.resize(data.V.rows() * 2);
         gradient.setZero();
@@ -312,9 +318,15 @@ namespace OptCuts {
                 const Eigen::Matrix2d& Vm = svd.matrixV();
                 double s1 = svd.singularValues()(0);
                 double s2 = svd.singularValues()(1);
-                // σ1 >= σ2 を保証（SVDは降順なのでそのまま）
-                const double si1 = sigma1_ideal_, si2 = sigma2_ideal_;
-                const double dE_ds1 = 2.0*s1/(si1*si1) - 2.0*(si1*si1)/(s1*s1*s1);
+                // σ1 clamp: in [sigma1_min_, sigma1_max_] → no gradient contribution
+                double dE_ds1;
+                if(s1 >= sigma1_min_ && s1 <= sigma1_max_) {
+                    dE_ds1 = 0.0;
+                } else {
+                    const double si1 = (s1 < sigma1_min_) ? sigma1_min_ : sigma1_max_;
+                    dE_ds1 = 2.0*s1/(si1*si1) - 2.0*(si1*si1)/(s1*s1*s1);
+                }
+                const double si2 = sigma2_ideal_;
                 const double dE_ds2 = 2.0*s2/(si2*si2) - 2.0*(si2*si2)/(s2*s2*s2);
                 const Eigen::Matrix2d dE_dJ = dE_ds1 * Um.col(0) * Vm.col(0).transpose()
                                             + dE_ds2 * Um.col(1) * Vm.col(1).transpose();
@@ -698,8 +710,8 @@ namespace OptCuts {
         logFile << "energyVal computation error = " << err << std::endl;
     }
     
-    SymDirichletEnergy::SymDirichletEnergy(double sigma1_ideal, double sigma2_ideal) :
-        Energy(true), sigma1_ideal_(sigma1_ideal), sigma2_ideal_(sigma2_ideal)
+    SymDirichletEnergy::SymDirichletEnergy(double sigma1_min, double sigma1_max, double sigma2_ideal) :
+        Energy(true), sigma1_min_(sigma1_min), sigma1_max_(sigma1_max), sigma2_ideal_(sigma2_ideal)
     {
     }
 }

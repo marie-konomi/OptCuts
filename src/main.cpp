@@ -151,8 +151,9 @@ int initCutOption = 0;
 bool outerLoopFinished = false;
 double upperBound = 4.1;
 const double convTol_upperBound = 1.0e-3;
-double sigma1_ideal = 1.0;
 double sigma2_ideal = 1.0;
+double sigma1_min = 1.0; // lower bound for σ1 clamped-symDirichlet measure
+double sigma1_max = 1.0; // upper bound for σ1 clamped-symDirichlet measure
 
 std::vector<std::pair<double, double>> energyChanges_bSplit, energyChanges_iSplit, energyChanges_merge;
 std::vector<std::vector<int>> paths_bSplit, paths_iSplit, paths_merge;
@@ -881,7 +882,7 @@ bool updateLambda_stationaryV(bool cancelMomentum = true, bool checkConvergence 
     // critical lambda scheme
     if(checkConvergence) {
         // update lambda until feasible update on T might be triggered
-        if(measure_bound > upperBound) {
+        if(measure_bound - upperBound > 0) {
             // need to cut further, increase energyParams[0]
             logFile << "curUpdated = " << energyParams[0] << ", increase" << std::endl;
             
@@ -1408,16 +1409,21 @@ int run_optcuts_main(int argc, char *argv[])
         std::cout << "bijectivity " << (bijectiveParam ? "ON" : "OFF") << std::endl;
     }
     if(argc > 8) {
-        sigma1_ideal = std::stod(argv[8]);
+        sigma1_min = std::stod(argv[8]);
     }
     if(argc > 9) {
-        sigma2_ideal = std::stod(argv[9]);
+        sigma1_max = std::stod(argv[9]);
     }
     if(argc > 10) {
-        initCutOption = std::stoi(argv[10]);
+        sigma2_ideal = std::stod(argv[10]);
     }
-    if(sigma1_ideal != 1.0 || sigma2_ideal != 1.0) {
-        std::cout << "Sigma ideal: sigma1_ideal = " << sigma1_ideal << ", sigma2_ideal = " << sigma2_ideal << std::endl;
+    if(argc > 11) {
+        initCutOption = std::stoi(argv[11]);
+    }
+    if(sigma1_min != 1.0 || sigma1_max != 1.0 || sigma2_ideal != 1.0) {
+        std::cout << "Sigma bounds: sigma1_min = " << sigma1_min
+                  << ", sigma1_max = " << sigma1_max
+                  << ", sigma2_ideal = " << sigma2_ideal << std::endl;
     }
     switch(initCutOption) {
         case 0:
@@ -1479,7 +1485,7 @@ int run_optcuts_main(int argc, char *argv[])
     // * Our approach
     texScale = 10.0 / (triSoup[0]->bbox.row(1) - triSoup[0]->bbox.row(0)).maxCoeff();
     energyParams.emplace_back(1.0 - lambda_init);
-    energyTerms.emplace_back(new OptCuts::SymDirichletEnergy(sigma1_ideal, sigma2_ideal));
+    energyTerms.emplace_back(new OptCuts::SymDirichletEnergy(sigma1_min, sigma1_max, sigma2_ideal));
 
     optimizer = new OptCuts::Optimizer(*triSoup[0], energyTerms, energyParams, 0, false, bijectiveParam && !rand1PInitCut); // for random one point initial cut, don't need air meshes in the beginning since it's impossible for a quad to intersect itself
     

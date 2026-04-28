@@ -38,10 +38,11 @@ namespace OptCuts {
         virtual void computeDivGradPerVert(const TriMesh& data, Eigen::VectorXd& divGradPerVert) const;
 
     public:
-        SymDirichletEnergy(double sigma1_ideal = 1.0, double sigma2_ideal = 1.0);
+        SymDirichletEnergy(double sigma1_min = 1.0, double sigma1_max = 1.0, double sigma2_ideal = 1.0);
 
     private:
-        double sigma1_ideal_;
+        double sigma1_min_;
+        double sigma1_max_;
         double sigma2_ideal_;
     };
     
