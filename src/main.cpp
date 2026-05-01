@@ -150,7 +150,7 @@ bool topoLineSearch = true;
 int initCutOption = 0;
 bool outerLoopFinished = false;
 double upperBound = 4.1;
-const double convTol_upperBound = 1.0e-3;
+double convTol_upperBound = 5.0e-3; // recomputed after upperBound is set
 double sigma2_ideal = 1.0;
 double sigma1_min = 1.0; // lower bound for σ1 clamped-symDirichlet measure
 double sigma1_max = 1.0; // upper bound for σ1 clamped-symDirichlet measure
@@ -823,7 +823,7 @@ bool updateLambda_stationaryV(bool cancelMomentum = true, bool checkConvergence 
         }
         
         // record best feasible UV map
-        if((measure_bound <= upperBound) && (E_se < E_se_bestFeasible)) {
+        if((measure_bound <= upperBound + convTol_upperBound) && (E_se < E_se_bestFeasible)) {
             iterNum_bestFeasible = iterNum;
             triSoup_bestFeasible = *triSoup[channel_result];
             E_se_bestFeasible = E_se;
@@ -848,7 +848,7 @@ bool updateLambda_stationaryV(bool cancelMomentum = true, bool checkConvergence 
     
     // convergence check
     if(checkConvergence) {
-        if(measure_bound <= upperBound) {
+        if(measure_bound <= upperBound + convTol_upperBound) {
             // save info at first feasible stationaryVT for comparison
             static bool saved = false;
             if(!saved) {
@@ -1402,6 +1402,7 @@ int run_optcuts_main(int argc, char *argv[])
                 std::cout << "use b_d = " << upperBound << std::endl;
             }
         }
+        convTol_upperBound = 2.0 * (upperBound - 4.0);
     }
     
     if(argc > 7) {
