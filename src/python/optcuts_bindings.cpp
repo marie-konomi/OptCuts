@@ -34,9 +34,27 @@ extern void toggleOptimization(void);
 extern double updateLambda(double measure_bound, double lambda_SD, double kappa, double kappa2);
 extern bool updateLambda_stationaryV(bool cancelMomentum, bool checkConvergence);
 extern void converge_preDrawFunc(igl::opengl::glfw::Viewer& viewer);
+extern bool preDrawFunc(igl::opengl::glfw::Viewer& viewer);
+extern bool postDrawFunc(igl::opengl::glfw::Viewer& viewer);
 
 // Globals from main.cpp (read/write as needed)
 extern std::string outputFolderPath;
+extern double fracThres;
+extern bool topoLineSearch;
+extern Eigen::MatrixXd UV;
+extern Eigen::MatrixXi FUV;
+
+extern bool stepByStepMode;
+extern int  viewerWidth;
+extern int  viewerHeight;
+extern bool viewUV;
+extern bool showTexture;
+
+// External UV/mesh set via Python — applied after readOBJ inside run_optcuts_main
+extern Eigen::MatrixXd extern_UV;
+extern Eigen::MatrixXi extern_FUV;
+extern Eigen::MatrixXd extern_V;
+extern Eigen::MatrixXi extern_F;
 extern int iterNum;
 extern int converged;
 extern bool optimization_on;
@@ -152,6 +170,46 @@ PYBIND11_MODULE(optcuts, m) {
         return run_optcuts_main(static_cast<int>(argv_c.size()), argv_c.data());
     }, py::arg("argv"),
     "Run main.cpp entry. argv[0]=prog name, argv[1]=progMode (0/10/100), argv[2]=mesh path, ... Same as OptCuts_bin.");
+
+    m.def("set_viewer_size", [](int w, int h) { viewerWidth = w; viewerHeight = h; },
+          py::arg("width"), py::arg("height"),
+          "Set the libigl viewer window size (default 800x600). Must be called before run(prog_mode=0/10).");
+    m.def("set_view_uv", [](bool uv) { viewUV = uv; }, py::arg("uv"),
+          "True = show UV (default), False = show 3D mesh. Must be called before run(prog_mode=0/10).");
+    m.def("set_show_texture", [](bool show) { showTexture = show; }, py::arg("show"),
+          "True = show checkerboard texture (default), False = plain white mesh.");
+
+    m.def("set_frac_thres", [](double t) { fracThres = t; }, py::arg("t"),
+          "Set fracture acceptance threshold (default 0.0). "
+          "Raise to e.g. 1e-4 to suppress tiny merge/split oscillations.");
+    m.def("get_frac_thres", []() { return fracThres; });
+
+    m.def("set_initial_mesh",
+          [](const Eigen::MatrixXd& v, const Eigen::MatrixXi& f) {
+              extern_V = v;
+              extern_F = f;
+          },
+          py::arg("v"), py::arg("f"),
+          "Set 3D mesh before run_main(), overriding the mesh loaded from file. "
+          "Use together with set_initial_uv() to pass a pre-cut mesh with its UV.");
+    m.def("clear_initial_mesh",
+          []() { extern_V.resize(0, 3); extern_F.resize(0, 3); },
+          "Clear the mesh set by set_initial_mesh().");
+
+    m.def("set_initial_uv",
+          [](const Eigen::MatrixXd& uv, const Eigen::MatrixXi& fuv) {
+              extern_UV  = uv;
+              extern_FUV = fuv;
+          },
+          py::arg("uv"), py::arg("fuv"),
+          "Set initial UV map before run_main(). "
+          "uv: (nUV, 2) float matrix. fuv: (nF, 3) int matrix (per-face UV indices). "
+          "When set, OptCuts uses this as the starting UV instead of computing Tutte's embedding. "
+          "Note: only first nV rows of uv are used (where nV == number of 3D vertices). "
+          "Call clear_initial_uv() to revert to Tutte's embedding.");
+    m.def("clear_initial_uv",
+          []() { extern_UV.resize(0, 0); extern_FUV.resize(0, 3); },
+          "Clear the initial UV map set by set_initial_uv().");
 
     // ----- main.cpp functions exposed 1:1 -----
     m.def("proceed_optimization", &proceedOptimization, py::arg("proceed_num") = 1,
@@ -313,4 +371,142 @@ PYBIND11_MODULE(optcuts, m) {
     "Convenience wrapper for headless OptCuts. Returns (UV, F, iter_num).\n"
     "sigma1_min/sigma1_max: acceptable σ1 range; outside this range adds a symmetric-Dirichlet\n"
     "penalty (σ1/ref)²+(ref/σ1)² to measure_bound, inside adds 2.");
+
+    // -------------------------------------------------------------------------
+    // step-by-step API (use run(..., step_by_step=True) to initialize)
+    // -------------------------------------------------------------------------
+    m.def("headless_step", []() -> bool {
+              if(outerLoopFinished) return false;
+              preDrawFunc(viewer);
+              postDrawFunc(viewer);
+              return !outerLoopFinished;
+          },
+          "Run one headless iteration (preDrawFunc + postDrawFunc). "
+          "Returns True if more steps remain, False when finished. "
+          "Must call run(..., step_by_step=True) first.");
+
+    m.def("is_finished", []() { return outerLoopFinished; },
+          "True when the OptCuts optimization has converged.");
+
+    m.def("finalize_run", []() -> py::tuple {
+#ifdef OPTCUTS_PYTHON
+              if(optimizer == nullptr || triSoup.empty())
+                  throw std::runtime_error("finalize_run: optimizer not initialized");
+              result_V_after_run   = optimizer->getResult().V;
+              result_F_after_run   = optimizer->getResult().F;
+              iterNum_after_run    = iterNum;
+              OptCuts::SigmaBoundEnergy::getSigmaFields(optimizer->getResult(),
+                  result_sigma1_after_run, result_sigma2_after_run, result_phi_after_run);
+              result_cohE_after_run    = optimizer->getResult().cohE;
+              result_V_rest_after_run  = optimizer->getResult().V_rest;
+              return py::make_tuple(result_V_after_run, result_F_after_run, iterNum_after_run,
+                                    result_cohE_after_run, result_V_rest_after_run);
+#else
+              const OptCuts::TriMesh& r = optimizer->getResult();
+              return py::make_tuple(r.V, r.F, iterNum, r.cohE, r.V_rest);
+#endif
+          },
+          "Retrieve results after step-by-step run finishes. "
+          "Returns (UV, F, iter_num, cohE, V_rest).");
+
+    // -------------------------------------------------------------------------
+    // run() — clean named-parameter API replacing run_main(argv_list)
+    // -------------------------------------------------------------------------
+    m.def("run",
+        [](const std::string& mesh_path,
+           double upper_bound,
+           double lambda_init,
+           bool   scaffolding,
+           double sigma1_min,
+           double sigma1_max,
+           double sigma2_ideal,
+           double frac_thres,
+           bool   topo_line_search,
+           int    init_cut_option,
+           int    prog_mode,
+           bool   step_by_step,
+           const Eigen::MatrixXd& v,
+           const Eigen::MatrixXi& f,
+           const Eigen::MatrixXd& uv,
+           const Eigen::MatrixXi& fuv)
+        -> py::tuple {
+            // Set globals that have no argv slot
+            fracThres      = frac_thres;
+            topoLineSearch = topo_line_search;
+            stepByStepMode = step_by_step;
+
+            // External mesh/UV (cleared by run_optcuts_main's reset block implicitly;
+            // we set them here so they survive the reset — reset does not touch these)
+            if(v.rows() > 0)  { extern_V = v;  extern_F = f; }
+            else              { extern_V.resize(0,3); extern_F.resize(0,3); }
+            if(uv.rows() > 0) { extern_UV = uv; extern_FUV = (fuv.rows() > 0 ? fuv : f); }
+            else              { extern_UV.resize(0,2); extern_FUV.resize(0,3); }
+
+            // Build argv
+            std::vector<std::string> argv_str = {
+                "optcuts", std::to_string(prog_mode), mesh_path,
+                std::to_string(lambda_init),
+                "1.0",                          // testID
+                "0",                            // methodType = MT_OPTCUTS
+                std::to_string(upper_bound),
+                scaffolding ? "1" : "0",
+                std::to_string(sigma1_min),
+                std::to_string(sigma1_max),
+                std::to_string(sigma2_ideal),
+                std::to_string(init_cut_option)
+            };
+            std::vector<char*> argv_c;
+            for(auto& s : argv_str) argv_c.push_back(const_cast<char*>(s.c_str()));
+
+            int ret = run_optcuts_main(static_cast<int>(argv_c.size()), argv_c.data());
+            if(ret != 0)
+                throw std::runtime_error("optcuts.run: run_optcuts_main returned " + std::to_string(ret));
+
+            if(step_by_step)
+                return py::make_tuple(py::none(), py::none(), py::none(), py::none(), py::none());
+#ifdef OPTCUTS_PYTHON
+            return py::make_tuple(result_V_after_run, result_F_after_run, iterNum_after_run,
+                                  result_cohE_after_run, result_V_rest_after_run);
+#else
+            if(optimizer == nullptr || triSoup.empty())
+                throw std::runtime_error("optcuts.run: no result after run");
+            const OptCuts::TriMesh& r = optimizer->getResult();
+            return py::make_tuple(r.V, r.F, iterNum, r.cohE, r.V_rest);
+#endif
+        },
+        py::arg("mesh_path"),
+        py::arg("upper_bound")      = 4.1,
+        py::arg("lambda_init")      = 1.0 - 1e-8,
+        py::arg("scaffolding")      = true,
+        py::arg("sigma1_min")       = 1.0,
+        py::arg("sigma1_max")       = 1.0,
+        py::arg("sigma2_ideal")     = 1.0,
+        py::arg("frac_thres")       = 0.0,
+        py::arg("topo_line_search") = true,
+        py::arg("init_cut_option")  = 0,
+        py::arg("prog_mode")        = 100,
+        py::arg("step_by_step")     = false,
+        py::arg("v")   = Eigen::MatrixXd(),
+        py::arg("f")   = Eigen::MatrixXi(),
+        py::arg("uv")  = Eigen::MatrixXd(),
+        py::arg("fuv") = Eigen::MatrixXi(),
+        R"(
+Run OptCuts (headless). Returns (UV, F, iter_num, cohE, V_rest).
+
+Parameters
+----------
+mesh_path       : path to input .obj/.off/.msh
+upper_bound     : SymDirichlet distortion bound b_d (> 4.0, default 4.1)
+lambda_init     : initial seam-length weight (default 1-1e-8)
+scaffolding     : enable bijectivity scaffold (default True)
+sigma1_min/max  : clamped-SymDirichlet σ1 band (default 1.0 = standard)
+sigma2_ideal    : ideal σ2 (default 1.0)
+frac_thres      : min EwDec to accept a cut/merge (default 0.0)
+topo_line_search: enable topology line search (default True)
+init_cut_option : 0=random 2-edge, 1=farthest 2-point (default 0)
+prog_mode       : 0=viewer, 10=offline, 100=headless (default 100)
+step_by_step    : if True, set up optimizer but don't run the loop (use headless_step())
+v, f            : pre-cut 3D mesh (optional; overrides mesh loaded from file)
+uv, fuv         : initial UV map (optional; overrides Tutte embedding)
+)");
 }

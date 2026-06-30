@@ -203,6 +203,25 @@ double GIFScale = 0.25;
 
 double secPast = 0.0;
 time_t lastStart_world;
+
+bool stepByStepMode = false; // when true, run() sets up but doesn't execute the headless loop
+int viewerWidth  = 800;
+int viewerHeight = 600;
+
+// External UV/mesh provided via Python — applied after readOBJ in run_optcuts_main
+Eigen::MatrixXd extern_UV;
+Eigen::MatrixXi extern_FUV;
+Eigen::MatrixXd extern_V;
+Eigen::MatrixXi extern_F;
+
+// Statics promoted to globals so they can be reset between run_optcuts_main calls
+static int iterNum_bestFeasible = -1;
+static OptCuts::TriMesh triSoup_bestFeasible;
+static double E_se_bestFeasible = __DBL_MAX__;
+static int lastStationaryIterNum = 0;
+static std::map<double, std::vector<std::pair<double, double>>> configs_stationaryV;
+static bool firstFeasibleS_saved = false;
+static bool firstFeasible_saved = false;
 Timer timer, timer_step;
 
 #ifdef OPTCUTS_PYTHON
@@ -747,12 +766,7 @@ bool updateLambda_stationaryV(bool cancelMomentum = true, bool checkConvergence 
     const double eps_lambda = std::min(1.0e-3, std::abs(updateLambda(measure_bound) - energyParams[0]));
     
     //TODO?: stop when first violates bounds from feasible, don't go to best feasible. check after each merge whether distortion is violated
-    // oscillation detection
-    static int iterNum_bestFeasible = -1;
-    static OptCuts::TriMesh triSoup_bestFeasible;
-    static double E_se_bestFeasible = __DBL_MAX__;
-    static int lastStationaryIterNum = 0; // still necessary because boundary and interior query are with same iterNum
-    static std::map<double, std::vector<std::pair<double, double>>> configs_stationaryV;
+    // oscillation detection (variables promoted to file-scope globals for reset between runs)
     if(iterNum != lastStationaryIterNum) {
         // not a roll back config
         const double lambda = 1.0 - energyParams[0];
@@ -850,15 +864,14 @@ bool updateLambda_stationaryV(bool cancelMomentum = true, bool checkConvergence 
     if(checkConvergence) {
         if(measure_bound <= upperBound + convTol_upperBound) {
             // save info at first feasible stationaryVT for comparison
-            static bool saved = false;
-            if(!saved) {
+            if(!firstFeasibleS_saved) {
 //                logFile << "saving firstFeasibleS..." << std::endl;
 //                saveScreenshot(outputFolderPath + "firstFeasibleS.png", 0.5, false, true); //TODO: saved is before roll back...
 //                triSoup[channel_result]->saveAsMesh(outputFolderPath + "firstFeasibleS_mesh.obj", F);
                 secPast += difftime(time(NULL), lastStart_world);
 //                saveInfoForPresent("info_firstFeasibleS.txt");
                 time(&lastStart_world);
-                saved = true;
+                firstFeasibleS_saved = true;
 //                logFile << "firstFeasibleS saved" << std::endl;
             }
             
@@ -1095,15 +1108,14 @@ bool preDrawFunc(igl::opengl::glfw::Viewer& viewer)
                     
                     if((methodType == OptCuts::MT_OPTCUTS) && (measure_bound <= upperBound)) {
                         // save info once bound is reached for comparison
-                        static bool saved = false;
-                        if(!saved) {
+                        if(!firstFeasible_saved) {
 //                            saveScreenshot(outputFolderPath + "firstFeasible.png", 0.5, false, true);
                             //                            triSoup[channel_result]->save(outputFolderPath + infoName + "_triSoup.obj");
 //                            triSoup[channel_result]->saveAsMesh(outputFolderPath + "firstFeasible_mesh.obj", F);
                             secPast += difftime(time(NULL), lastStart_world);
 //                            saveInfoForPresent("info_firstFeasible.txt");
                             time(&lastStart_world);
-                            saved = true;
+                            firstFeasible_saved = true;
                         }
                     }
                     
@@ -1214,6 +1226,49 @@ int run_optcuts_main(int argc, char *argv[])
     // Construct the viewer here (not at global init time) to avoid GLFW crash on import.
     new (&viewer_storage) igl::opengl::glfw::Viewer();
 #endif
+    // Reset all globals/promoted-statics so run_optcuts_main can be called multiple times
+    {
+        iterNum = 0;
+        converged = 0;
+        optimization_on = false;
+        outerLoopFinished = false;
+        fractureMode = false;
+        opType_queried = -1;
+        reQuery = false;
+        secPast = 0.0;
+        saveInfo_postDraw = false;
+        infoName = "";
+        offlineMode = false;
+        headlessMode = false;
+        upperBound = 4.1;
+        convTol_upperBound = 5.0e-3;
+        sigma1_min = 1.0;
+        sigma1_max = 1.0;
+        sigma2_ideal = 1.0;
+        bijectiveParam = true;
+        rand1PInitCut = false;
+        initCutOption = 0;
+        filterExp_in = 0.6;
+        energyChanges_bSplit.clear();
+        energyChanges_iSplit.clear();
+        energyChanges_merge.clear();
+        paths_bSplit.clear();
+        paths_iSplit.clear();
+        paths_merge.clear();
+        newVertPoses_bSplit.clear();
+        newVertPoses_iSplit.clear();
+        newVertPoses_merge.clear();
+        path_queried.clear();
+        // promoted statics
+        iterNum_bestFeasible = -1;
+        triSoup_bestFeasible = OptCuts::TriMesh();
+        E_se_bestFeasible = __DBL_MAX__;
+        lastStationaryIterNum = 0;
+        configs_stationaryV.clear();
+        firstFeasibleS_saved = false;
+        firstFeasible_saved = false;
+    }
+
     int progMode = 0;
     if(argc > 1) {
         progMode = std::stoi(argv[1]);
@@ -1270,26 +1325,38 @@ int run_optcuts_main(int argc, char *argv[])
     std::string meshFolderPath = meshFilePath.substr(0, meshFilePath.find_last_of('/'));
     std::string meshName = meshFileName.substr(0, meshFileName.find_last_of('.'));
     
-    // Load mesh
-    const std::string suffix = meshFilePath.substr(meshFilePath.find_last_of('.'));
-    bool loadSucceed = false;
-    if(suffix == ".off") {
-        loadSucceed = igl::readOFF(meshFilePath, V, F);
-    }
-    else if(suffix == ".obj") {
-        loadSucceed = igl::readOBJ(meshFilePath, V, UV, N, F, FUV, FN);
-    }
-    else if(suffix == ".msh") {
-        loadSucceed = readMSH(meshFilePath, V, F);
+    // Load mesh (skipped when extern_V is provided)
+    if(extern_V.rows() > 0) {
+        V = extern_V;
+        F = extern_F;
+        std::cout << "Using externally-provided mesh (" << V.rows() << " verts, " << F.rows() << " tris)." << std::endl;
     }
     else {
-        std::cout << "unkown mesh file format!" << std::endl;
-        return -1;
+        const std::string suffix = meshFilePath.substr(meshFilePath.find_last_of('.'));
+        bool loadSucceed = false;
+        if(suffix == ".off") {
+            loadSucceed = igl::readOFF(meshFilePath, V, F);
+        }
+        else if(suffix == ".obj") {
+            loadSucceed = igl::readOBJ(meshFilePath, V, UV, N, F, FUV, FN);
+        }
+        else if(suffix == ".msh") {
+            loadSucceed = readMSH(meshFilePath, V, F);
+        }
+        else {
+            std::cout << "unkown mesh file format!" << std::endl;
+            return -1;
+        }
+        if(!loadSucceed) {
+            std::cout << "failed to load mesh!" << std::endl;
+            return -1;
+        }
     }
-    
-    if(!loadSucceed) {
-        std::cout << "failed to load mesh!" << std::endl;
-        return -1;
+    // Apply externally-set UV (overrides anything loaded from file).
+    if(extern_UV.rows() > 0) {
+        UV  = extern_UV;
+        FUV = (extern_FUV.rows() > 0) ? extern_FUV : F;
+        std::cout << "Using externally-provided UV (" << UV.rows() << " verts)." << std::endl;
     }
     vertAmt_input = V.rows();
     
@@ -1520,9 +1587,14 @@ int run_optcuts_main(int argc, char *argv[])
     //////////////////////////////////////////////////////////////////////////////
     
     if(headlessMode) {
-        while(!outerLoopFinished) {
-            preDrawFunc(viewer);
-            postDrawFunc(viewer);
+        if(!stepByStepMode) {
+            while(!outerLoopFinished) {
+                preDrawFunc(viewer);
+                postDrawFunc(viewer);
+            }
+        } else {
+            // step_by_step=True: caller drives the loop via headless_step()
+            return 0;
         }
     }
     else {
@@ -1538,6 +1610,7 @@ int run_optcuts_main(int argc, char *argv[])
         viewer.data().point_size = fracTailSize;
         viewer.data().show_overlay = true;
         updateViewerData();
+        viewer.resize(viewerWidth, viewerHeight);
         viewer.launch();
     }
     
@@ -1555,8 +1628,13 @@ int run_optcuts_main(int argc, char *argv[])
     for(auto& eI : energyTerms) {
         delete eI;
     }
+    energyTerms.clear();
+    energyParams.clear();
     delete optimizer;
+    optimizer = nullptr;
     delete triSoup[0];
+    triSoup.clear();
+    return 0;
 }
 
 static void initTriSoup(const std::string& meshName, const std::string& folderTail,
@@ -1573,7 +1651,7 @@ static void initTriSoup(const std::string& meshName, const std::string& folderTa
         //right now OptCuts assumes input UV is a set of topological disks
 
         bool recompute_UV_needed = !temp->checkInversion();
-        if ((!recompute_UV_needed) && bijectiveParam && (bnd_all.size() > 1)) {
+        if ((!recompute_UV_needed) && bijectiveParam && (bnd_all.size() > 1) && (extern_UV.rows() == 0)) {
             //TODO: check overlaps and decide whether needs recompute UV
             //needs to check even if bnd_all.size() == 1
             //right now OptCuts take the input seams and recompute UV by default when bijective mapping is enabled
