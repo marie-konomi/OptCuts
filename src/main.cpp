@@ -1555,7 +1555,10 @@ int run_optcuts_main(int argc, char *argv[])
     energyParams.emplace_back(1.0 - lambda_init);
     energyTerms.emplace_back(new OptCuts::SymDirichletEnergy(sigma1_min, sigma1_max, sigma2_ideal));
 
-    optimizer = new OptCuts::Optimizer(*triSoup[0], energyTerms, energyParams, 0, false, bijectiveParam && !rand1PInitCut); // for random one point initial cut, don't need air meshes in the beginning since it's impossible for a quad to intersect itself
+    // mute=headlessMode: in headless/Python runs, suppress the per-step std::cout/logFile
+    // output and per-step timers (all guarded by !mute in Optimizer). These flush every
+    // descent step and are pure overhead when stdout is captured/piped (e.g. uv, notebooks).
+    optimizer = new OptCuts::Optimizer(*triSoup[0], energyTerms, energyParams, 0, headlessMode, bijectiveParam && !rand1PInitCut); // for random one point initial cut, don't need air meshes in the beginning since it's impossible for a quad to intersect itself
     
     optimizer->precompute();
     triSoup.emplace_back(&optimizer->getResult());
